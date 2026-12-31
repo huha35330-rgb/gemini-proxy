@@ -1,3 +1,11 @@
+const FALLBACK_MODELS = [
+  "gemini-3.6-flash",
+  "gemini-3.5-flash-lite",
+  "gemini-helium",
+  "gemini-3.1-flash-lite",
+  "gemini-4-hydrogen",
+];
+
 export default {
   async fetch(request) {
     const cors = {
@@ -20,7 +28,8 @@ export default {
       }
 
       const body = await request.json();
-      const model = (body.model || "gemini-3.5-flash-lite").trim();
+      const primaryModel = (body.model || "gemini-3.6-flash").trim();
+      const modelsToTry = [primaryModel, ...FALLBACK_MODELS.filter((m) => m !== primaryModel)];
       const isStream = Boolean(body.stream);
 
       const systemParts = [];
@@ -49,29 +58,41 @@ export default {
         contents.push({ role: "user", parts: [{ text: "(Tiếp tục)" }] });
       }
 
-      const payload = {
-        contents,
-        safetySettings: [
-          { category: "HARM_CATEGORY_HARASSMENT", threshold: "BLOCK_NONE" },
-          { category: "HARM_CATEGORY_HATE_SPEECH", threshold: "BLOCK_NONE" },
-          { category: "HARM_CATEGORY_SEXUALLY_EXPLICIT", threshold: "BLOCK_NONE" },
-          { category: "HARM_CATEGORY_DANGEROUS_CONTENT", threshold: "BLOCK_NONE" },
-        ],
-      };
-      if (systemParts.length) payload.systemInstruction = { parts: systemParts };
-      if (typeof body.max_tokens === "number" && body.max_tokens > 0) {
-        payload.generationConfig = { maxOutputTokens: body.max_tokens };
-      }
-
       const action = isStream ? "streamGenerateContent?alt=sse" : "generateContent";
-      const gRes = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:${action}`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
-          body: JSON.stringify(payload),
+      let gRes = null;
+      let usedModel = primaryModel;
+
+      for (const m of modelsToTry) {
+        const payload = {
+          contents,
+          safetySettings: [
+            { category: "HARM_CATEGORY_HARASSMENT", threshold: "BLOCK_NONE" },
+            { category: "HARM_CATEGORY_HATE_SPEECH", threshold: "BLOCK_NONE" },
+            { category: "HARM_CATEGORY_SEXUALLY_EXPLICIT", threshold: "BLOCK_NONE" },
+            { category: "HARM_CATEGORY_DANGEROUS_CONTENT", threshold: "BLOCK_NONE" },
+          ],
+          generationConfig: {},
+        };
+        if (systemParts.length) payload.systemInstruction = { parts: systemParts };
+        if (typeof body.max_tokens === "number" && body.max_tokens > 0) {
+          payload.generationConfig.maxOutputTokens = body.max_tokens;
         }
-      );
+        if (!m.includes("2.5")) {
+          payload.generationConfig.thinkingConfig = { thinkingLevel: "low" };
+        }
+        if (!Object.keys(payload.generationConfig).length) delete payload.generationConfig;
+
+        gRes = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(m)}:${action}`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
+            body: JSON.stringify(payload),
+          }
+        );
+        usedModel = m;
+        if (gRes.ok || gRes.status !== 503) break;
+      }
 
       if (!gRes.ok) {
         const errText = await gRes.text();
@@ -93,7 +114,7 @@ export default {
             id: "chatcmpl-gemini",
             object: "chat.completion",
             created: Math.floor(Date.now() / 1000),
-            model,
+            model: usedModel,
             choices: [{ index: 0, message: { role: "assistant", content: text }, finish_reason: "stop" }],
           }),
           { status: 200, headers: { ...cors, "Content-Type": "application/json" } }
@@ -130,7 +151,7 @@ export default {
                       id: "chatcmpl-gemini",
                       object: "chat.completion.chunk",
                       created: Math.floor(Date.now() / 1000),
-                      model,
+                      model: usedModel,
                       choices: [{ index: 0, delta: { content: text }, finish_reason: null }],
                     };
                     controller.enqueue(encoder.encode(`data: ${JSON.stringify(chunk)}\n\n`));
@@ -142,7 +163,7 @@ export default {
               id: "chatcmpl-gemini",
               object: "chat.completion.chunk",
               created: Math.floor(Date.now() / 1000),
-              model,
+              model: usedModel,
               choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
             };
             controller.enqueue(encoder.encode(`data: ${JSON.stringify(endChunk)}\n\n`));
